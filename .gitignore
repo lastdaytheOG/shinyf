@@ -1,0 +1,73 @@
+# Large AI models
+*.onnx
+*.litertlm
+*.bin
+*.gguf
+
+# Large/private assets
+app/src/main/assets/
+app/src/main/ml/
+
+# Android Studio
+.idea/
+*.iml
+
+# Build outputs
+build/
+**/build/
+.gradle/
+.cxx/
+**/.cxx/
+
+# Local Android config
+local.properties
+
+# Secrets
+.env
+.env.*
+secrets.properties
+keystore.properties
+*.jks
+*.keystore
+
+# Text files and specific unwanted files
+*.txt
+whatsapp_tree.xml
+project_structure.txt
+git-files.txt
+
+# OS junk
+.DS_Store
+Thumbs.db
+# Logs and debug outputs
+*.log
+*.txt
+
+# UI / device dumps
+chatgpt_dump.xml
+current_state.xml
+edit.xml
+gemini_dump.xml
+google_search_dump.xml
+now.xml
+real_gemini.xml
+wa_after.xml
+wa_main.xml
+wa_search_open.xml
+window_dump.xml
+
+# Replay and generated test data
+replays/
+replay*.json
+gemini_replay.json
+telemetry.csv
+
+# Strange temporary/generated files
+findstr
+set
+type
+logcat.txtgit
+
+# Local scripts, if you don't want them public
+pull_replays.bat
+regress.bat
