@@ -40,7 +40,10 @@ object ProfilerStage {
     const val DEDUP = "dedup"
     const val ROOM = "room"              // Room txn (chunk rows / image item)
     const val BM25 = "bm25"              // BM25 add (document path)
-    const val EMBED = "embed"            // embed + HNSW add (image path)
+    // Sprint S2: EMBED is now embedding inference ONLY (embed() wall: queue + compute);
+    // the HNSW insert + coalesced mapping persist it used to include moved to HNSW.
+    const val EMBED = "embed"            // embedding inference (image path)
+    const val HNSW = "hnsw"              // HNSW insert + mapping persist (image path)
     const val META = "meta"              // metadata extraction (image path)
     const val OCR_IMAGE = "ocrImage"     // whole-image OCR ensemble (image path)
     const val PDF_OPEN = "pdfOpen"

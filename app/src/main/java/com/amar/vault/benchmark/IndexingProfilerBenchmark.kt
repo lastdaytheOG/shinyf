@@ -120,7 +120,7 @@ object ProfilerReportMath {
         )
         val flatKeys = listOf(
             ProfilerStage.DEDUP, ProfilerStage.ROOM, ProfilerStage.BM25,
-            ProfilerStage.EMBED, ProfilerStage.META, ProfilerStage.OCR_IMAGE,
+            ProfilerStage.EMBED, ProfilerStage.HNSW, ProfilerStage.META, ProfilerStage.OCR_IMAGE,
         )
         val totals = LinkedHashMap<String, Double>()
         fun add(k: String, v: Double) {
@@ -235,7 +235,8 @@ object ProfilerReportMath {
                 "reduce whole-document strip cost (see the Indexing module's probe.pdfStrip dedup/font breakdown for the safe lever)"
             largest.key == ProfilerStage.RENDER ->
                 "reduce fallback-page render cost (dpi / bitmap size)"
-            largest.key == ProfilerStage.EMBED -> "batch or defer embedding"
+            largest.key == ProfilerStage.EMBED -> "batch or defer embedding (inference dominates — see embed.queue/compute/tokens metrics)"
+            largest.key == ProfilerStage.HNSW -> "batch HNSW insertion / coalesce mapping persistence"
             largest.key == ProfilerStage.ROOM || largest.key == ProfilerStage.BM25 -> "batch index writes"
             else -> "investigate '${largest.key}' — it dominates but has no instrumented sub-breakdown yet"
         }

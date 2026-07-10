@@ -52,12 +52,27 @@ class VectorIndexUpdater(
             vectorSearch.initialize()
         }
 
+        // Sprint S2 — observation-only per-doc attribution (E3 pattern): the recorder is
+        // found via the coroutine context, null unless the capture toggle is on. EMBED and
+        // HNSW are attributed separately so "batch or defer embedding" recommendations can
+        // distinguish model inference from native index insertion.
+        val prof = kotlin.coroutines.coroutineContext[DocProfileRecorder]
+
+        // EMBED (umbrella, unchanged meaning): whole embed→HNSW loop wall time per item.
         val embedStart = System.currentTimeMillis()
         entries.forEachIndexed { index, entry ->
+            val t0 = System.nanoTime()
             val vector = AppEmbeddingEngine.embedPassage(context, entry.text)
+            val tEmbedDone = System.nanoTime()
             val added = vectorSearch.indexVector(
                 entry.id, vector, entry.parentId, entry.chunkIndex, entry.totalChunks
             )
+            val tHnswDone = System.nanoTime()
+            IndexMetrics.recordDuration(
+                IndexMetrics.Timing.HNSW_INSERT, (tHnswDone - tEmbedDone) / 1_000_000
+            )
+            prof?.stageNs(ProfilerStage.EMBED, tEmbedDone - t0)
+            prof?.stageNs(ProfilerStage.HNSW, tHnswDone - tEmbedDone)
             VaultLog.v("IndexTiming", "Chunk $index indexed: $added")
             onIndexed(index)
         }
@@ -65,7 +80,9 @@ class VectorIndexUpdater(
 
         // Coalesced: one mappings write per cool-down window instead of a full JSON rewrite
         // per image. Batch flush points (worker saveState calls) remain immediate.
+        val tPersist = System.nanoTime()
         vectorSearch.persistIdMappingsDeferred()
+        prof?.stageNs(ProfilerStage.HNSW, System.nanoTime() - tPersist)
     }
 }
 

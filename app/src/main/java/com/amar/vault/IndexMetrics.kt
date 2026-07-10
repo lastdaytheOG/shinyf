@@ -47,6 +47,16 @@ object IndexMetrics {
         const val OCR_TESS_TIMEOUT = "ocr.tess_timeout"
         const val OCR_TESS_INPUT_DOWNSCALED = "ocr.tess_input_downscaled"
         const val OCR_UPSCALE_BYPASSED = "ocr.upscale_bypassed"
+        // Sprint S2 — embedding truncation visibility: one count per embed() call whose
+        // pre-truncation token count exceeded the model's content window (MAX_SEQ_LEN − 2).
+        // Truncation percentage = embed.truncated / embed.tokens_pre_truncation.count.
+        const val EMBED_TRUNCATED = "embed.truncated"
+        // Sprint S2 — bulk pre-decode dedup: candidate skipped BEFORE bitmap decode because
+        // its URI is already indexed and MediaStore says it is unmodified since then.
+        const val INDEX_SKIPPED_PRE_DECODE = "index.skipped_pre_decode"
+        // Sprint S2 — adaptive bulk cooldown: a post-burst cooldown that the fixed policy
+        // would have slept but the thermal signal said was unnecessary (device cool).
+        const val BULK_COOLDOWN_SKIPPED = "bulk.cooldown_skipped"
     }
 
     object Timing {
@@ -98,6 +108,38 @@ object IndexMetrics {
         // amplification signal: one pathological page stalls every other document's
         // strategy 5 in the process, which is how a slow page becomes a slow BATCH.
         const val OCR_TESSERACT_QUEUE = "ocr.tesseract_queue_ms"
+        // ── Sprint S2 — embedding cost decomposition (Solution-2 Phase 1) ─────────
+        // EMBED (above) stays the per-item umbrella: the whole embed→HNSW loop wall time,
+        // unchanged so pre-S2 reports remain comparable. The keys below break it down.
+        // One-time ONNX session + tokenizer construction (never steady-state inference).
+        const val EMBED_INIT = "embed.init_ms"
+        // Wait for the process-wide embed mutex (serialization amplification — search
+        // queries and indexing share the same single-lane engine).
+        const val EMBED_QUEUE = "embed.queue_ms"
+        // Warm single-inference compute (tensor prep + session.run + pooling), inside the lock.
+        const val EMBED_COMPUTE = "embed.compute_ms"
+        // The instance's FIRST inference — EP warm-up etc. Recorded here INSTEAD of
+        // EMBED_COMPUTE so cold-start never pollutes steady-state numbers.
+        const val EMBED_COLD = "embed.cold_first_inference_ms"
+        // Content-token count BEFORE truncation, one sample per embed() call — .avg is the
+        // real token load; compare with the MAX_SEQ_LEN−2 window to size the truncation loss.
+        const val EMBED_TOKENS = "embed.tokens_pre_truncation"
+        // Warm compute latency bucketed by tokens actually SUPPLIED to the model
+        // (min(preTruncation, MAX_SEQ_LEN−2)) — the "latency by token-count bucket" report.
+        const val EMBED_COMPUTE_TOK_LE32 = "embed.compute_ms.tok_le32"
+        const val EMBED_COMPUTE_TOK_LE64 = "embed.compute_ms.tok_33_64"
+        const val EMBED_COMPUTE_TOK_LE96 = "embed.compute_ms.tok_65_96"
+        const val EMBED_COMPUTE_TOK_GT96 = "embed.compute_ms.tok_97_126"
+        // Native HNSW insert (indexVector), per chunk — previously folded invisibly into EMBED.
+        const val HNSW_INSERT = "hnsw.insert_ms"
+        // ── Sprint S2 — image decode visibility (Solution-2 Claim C) ──────────────
+        // Full-bitmap decode wall time (bulk decodeStream + BitmapDecoding.loadSoftware).
+        const val DECODE = "decode.image_ms"
+        // Decoded geometry, megapixels ×100 (one sample per decode) — .avg/100 = mean MP.
+        const val DECODE_MEGAPIXELS_X100 = "decode.image_megapixels_x100"
+        // Actual post-burst cooldown slept by the bulk path (adaptive policy) — the
+        // before/after signal for the removed fixed 2s sleeps.
+        const val BULK_COOLDOWN = "bulk.cooldown_ms"
     }
 
     fun increment(name: String, delta: Long = 1) {

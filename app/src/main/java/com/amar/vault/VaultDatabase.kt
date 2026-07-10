@@ -55,6 +55,12 @@ data class VaultItemSearchData(
     val itemType: String
 )
 
+/** Sprint S2 — light projection for the bulk pre-decode dedup check (uri → indexed-at). */
+data class VaultItemUriStamp(
+    val uri: String,
+    val timestamp: Long
+)
+
 @Dao
 interface VaultDao {
 
@@ -106,6 +112,11 @@ interface VaultDao {
 
     @Query("SELECT uri FROM vault_items")
     suspend fun getAllUris(): List<String>
+
+    // Sprint S2 — bulk pre-decode dedup: uri + indexing timestamp only (no OCR text
+    // hydration). Duplicate uris (re-indexed edits) are collapsed by callers via max().
+    @Query("SELECT uri, timestamp FROM vault_items")
+    suspend fun getAllUriStamps(): List<VaultItemUriStamp>
 
     @Query("SELECT * FROM vault_items WHERE originalUri = :uri LIMIT 1")
     suspend fun findByOriginalUri(uri: String): VaultItem?

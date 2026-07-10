@@ -6,7 +6,11 @@ import java.io.InputStreamReader
 
 data class TokenizerOutput(
     val inputIds: IntArray,
-    val attentionMask: IntArray
+    val attentionMask: IntArray,
+    /** Content-token count BEFORE truncation (special tokens excluded). */
+    val totalTokens: Int = 0,
+    /** True when [totalTokens] exceeded the content window (maxLength − 2) and the tail was dropped. */
+    val truncated: Boolean = false,
 )
 
 /**
@@ -95,7 +99,12 @@ class SimpleTokenizer(context: Context) {
             attentionMask[sepPos] = 1
         }
 
-        return TokenizerOutput(inputIds, attentionMask)
+        return TokenizerOutput(
+            inputIds = inputIds,
+            attentionMask = attentionMask,
+            totalTokens = tokenIds.size,
+            truncated = tokenIds.size > maxTokens,
+        )
     }
 
     private fun unigramTokenize(text: String): List<Int> {

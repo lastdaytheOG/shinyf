@@ -11,6 +11,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.LongBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
 class EmbeddingEngine(context: Context) {
@@ -25,6 +26,17 @@ class EmbeddingEngine(context: Context) {
 
         fun warmUp(context: Context) {
             copyModelToStorage(context)
+        }
+
+        /**
+         * Sprint S2 — warm compute latency bucketed by the tokens actually SUPPLIED to the
+         * model (post-truncation content tokens). Pure mapping, host-testable.
+         */
+        fun tokenBucketMetric(suppliedTokens: Int): String = when {
+            suppliedTokens <= 32 -> IndexMetrics.Timing.EMBED_COMPUTE_TOK_LE32
+            suppliedTokens <= 64 -> IndexMetrics.Timing.EMBED_COMPUTE_TOK_LE64
+            suppliedTokens <= 96 -> IndexMetrics.Timing.EMBED_COMPUTE_TOK_LE96
+            else                 -> IndexMetrics.Timing.EMBED_COMPUTE_TOK_GT96
         }
 
         private fun copyModelToStorage(context: Context): File {
@@ -47,6 +59,20 @@ class EmbeddingEngine(context: Context) {
     // ELITE FIX: Protects native zero-copy memory from concurrent Search vs Indexing writes
     private val embedMutex = Mutex()
 
+    // Sprint S2 — cold-start isolation: the instance's first inference (EP warm-up, lazy
+    // kernel compilation) is recorded as EMBED_COLD, never mixed into EMBED_COMPUTE.
+    private val firstInferenceDone = AtomicBoolean(false)
+
+    /**
+     * The execution provider this session was CONFIGURED with — honest reporting only.
+     * "nnapi" when addNnapi() succeeded; otherwise "cpu-default" (ONNX Runtime's default
+     * CPU EP — XNNPACK is NOT explicitly enabled anywhere in this engine; see init).
+     * Which nodes NNAPI actually took is not observable through the Java API.
+     */
+    @Volatile
+    var configuredExecutionProvider: String = "cpu-default"
+        private set
+
     // Pre-allocated native C++ memory — reused for every inference call.
     // Zero JVM heap allocations per embed() call.
     private val directInputBuffer: LongBuffer = ByteBuffer
@@ -65,6 +91,9 @@ class EmbeddingEngine(context: Context) {
         .asLongBuffer()
 
     init {
+        // Sprint S2 — initialization is timed separately (EMBED_INIT) and must never be
+        // counted as steady-state inference.
+        val tInit = System.currentTimeMillis()
         val modelFile = copyModelToStorage(context)
 
         val opts = OrtSession.SessionOptions().apply {
@@ -81,25 +110,49 @@ class EmbeddingEngine(context: Context) {
                 ChipsetFamily.DIMENSITY_8000 -> {
                     try {
                         addNnapi()
-                        android.util.Log.d("EmbeddingEngine", "✓ NNAPI enabled (high-end chip)")
+                        configuredExecutionProvider = "nnapi"
+                        android.util.Log.d("EmbeddingEngine", "✓ NNAPI EP added (high-end chip)")
                     } catch (e: Exception) {
-                        android.util.Log.d("EmbeddingEngine", "NNAPI failed, using XNNPACK: ${e.message}")
+                        // Honest log (Sprint S2): the fallback is ORT's DEFAULT CPU EP.
+                        // XNNPACK is not explicitly enabled anywhere in this engine.
+                        android.util.Log.d("EmbeddingEngine", "NNAPI failed → ONNX Runtime default CPU EP: ${e.message}")
                     }
                 }
                 else -> {
-                    android.util.Log.d("EmbeddingEngine", "✓ XNNPACK/CPU selected (mid-range chip)")
+                    // Honest log (Sprint S2): previously claimed "XNNPACK" but no
+                    // addXnnpack() call exists — this is ORT's default CPU EP.
+                    android.util.Log.d("EmbeddingEngine", "✓ ONNX Runtime default CPU EP (XNNPACK NOT explicitly enabled; mid-range chip)")
                 }
             }
         }
 
         session   = ortEnv.createSession(modelFile.absolutePath, opts)
         tokenizer = SimpleTokenizer(context)
+        IndexMetrics.recordDuration(IndexMetrics.Timing.EMBED_INIT, System.currentTimeMillis() - tInit)
     }
 
     suspend fun embed(text: String, isQuery: Boolean = false): FloatArray {
+        // Sprint S2 — tokenization is pure CPU over read-only vocab tables, so it runs
+        // OUTSIDE the mutex: concurrent callers no longer serialize on tokenization, and
+        // the token stats below never extend the critical section. Output is identical —
+        // encode() depends only on `text`.
+        val encoded = tokenizer.encode(text, MAX_SEQ_LEN)
+        IndexMetrics.recordDuration(IndexMetrics.Timing.EMBED_TOKENS, encoded.totalTokens.toLong())
+        if (encoded.truncated) IndexMetrics.increment(IndexMetrics.Event.EMBED_TRUNCATED)
+        val suppliedTokens = minOf(encoded.totalTokens, MAX_SEQ_LEN - 2)
+
+        // Sprint S2 — queue wait measured OUTSIDE the lock (same pattern as the Tesseract
+        // queue metric): serialization amplification between search and indexing embeds.
+        val tQueue = System.currentTimeMillis()
+
         // Locks the native memory buffers so only one thread can write at a time
         return embedMutex.withLock {
-            val encoded = tokenizer.encode(text, MAX_SEQ_LEN)
+            IndexMetrics.recordDuration(
+                IndexMetrics.Timing.EMBED_QUEUE, System.currentTimeMillis() - tQueue
+            )
+            val tCompute = System.currentTimeMillis()
+            val cold = firstInferenceDone.compareAndSet(false, true)
+            try {
 
             // ── Zero-copy: write directly into pre-allocated native memory ────────
             directInputBuffer.clear()
@@ -173,6 +226,17 @@ class EmbeddingEngine(context: Context) {
                 attentionMaskTensor?.close()
                 tokenTypeIdsTensor?.close()
                 output?.close()
+            }
+
+            } finally {
+                // Sprint S2 — warm compute vs cold first-inference, recorded disjointly.
+                val computeMs = System.currentTimeMillis() - tCompute
+                if (cold) {
+                    IndexMetrics.recordDuration(IndexMetrics.Timing.EMBED_COLD, computeMs)
+                } else {
+                    IndexMetrics.recordDuration(IndexMetrics.Timing.EMBED_COMPUTE, computeMs)
+                    IndexMetrics.recordDuration(tokenBucketMetric(suppliedTokens), computeMs)
+                }
             }
         }
     }

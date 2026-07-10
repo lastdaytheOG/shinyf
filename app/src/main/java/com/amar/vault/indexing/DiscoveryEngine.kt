@@ -37,6 +37,13 @@ class DiscoveryEngine(context: Context) {
     /** Result of a processing run. [cancelled] is true iff the run stopped on a cooperative cancel. */
     data class DiscoveryOutcome(val cancelled: Boolean)
 
+    /**
+     * Sprint S2 — one discovered candidate with the cheap identity metadata the pre-decode
+     * dedup gate needs. [dateModifiedSec] is MediaStore DATE_MODIFIED (epoch seconds);
+     * 0/negative = unknown, which [PreDecodeDedup.shouldSkip] treats as "never skip".
+     */
+    data class Candidate(val uri: Uri, val dateModifiedSec: Long)
+
     // ── 1–3. MediaStore query + candidate discovery + dedup ───────────────────
 
     /**
@@ -44,13 +51,22 @@ class DiscoveryEngine(context: Context) {
      * [DiscoverySpec.dedupAgainstIndexed] — drop URIs already present in Room. Ordering is
      * preserved through the dedup filter.
      */
-    suspend fun discover(spec: DiscoverySpec): List<Uri> {
+    suspend fun discover(spec: DiscoverySpec): List<Uri> =
+        discoverDetailed(spec).map { it.uri }
+
+    /**
+     * Sprint S2 — same query, same rows, same order as [discover] (one shared implementation),
+     * additionally reading DATE_MODIFIED per row. Adding a projection column cannot change
+     * which rows match or their order, so [discover]'s URI list is byte-identical to pre-S2.
+     */
+    suspend fun discoverDetailed(spec: DiscoverySpec): List<Candidate> {
         val collection = resolveCollection(spec.mediaScope)
 
         // Only _ID is ever read to build the URI; RELATIVE_PATH / DATE_ADDED are referenced by the
         // selection, which SQLite evaluates regardless of projection — so a canonical [_ID]
         // projection returns the identical URI list the per-trigger projections did.
-        val projection = arrayOf(MediaStore.Images.Media._ID)
+        // DATE_MODIFIED (Sprint S2) feeds only the pre-decode dedup gate.
+        val projection = arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DATE_MODIFIED)
 
         val clauses = mutableListOf<String>()
         val args = mutableListOf<String>()
@@ -68,17 +84,32 @@ class DiscoveryEngine(context: Context) {
         val selectionArgs = if (args.isEmpty()) null else args.toTypedArray()
         val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
 
-        val uris = mutableListOf<Uri>()
+        val candidates = mutableListOf<Candidate>()
         contentResolver.query(collection, projection, selection, selectionArgs, sortOrder)?.use { c ->
             val idCol = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+            val modCol = c.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED)
             while (c.moveToNext()) {
-                uris += ContentUris.withAppendedId(collection, c.getLong(idCol))
+                candidates += Candidate(
+                    uri = ContentUris.withAppendedId(collection, c.getLong(idCol)),
+                    dateModifiedSec = if (modCol >= 0 && !c.isNull(modCol)) c.getLong(modCol) else 0L,
+                )
             }
         }
 
-        if (!spec.dedupAgainstIndexed) return uris
+        if (!spec.dedupAgainstIndexed) return candidates
         val indexed = dao.getAllUris().toHashSet()
-        return uris.filter { it.toString() !in indexed }
+        return candidates.filter { it.uri.toString() !in indexed }
+    }
+
+    /**
+     * Sprint S2 — uri → latest indexing timestamp for every indexed row (duplicate uris from
+     * re-indexed edits collapse to the newest). Input to [PreDecodeDedup.shouldSkip]; lives
+     * here because dedup against already-indexed content is this engine's concern (§3 above).
+     */
+    suspend fun indexedUriStamps(): Map<String, Long> {
+        val stamps = HashMap<String, Long>()
+        for (s in dao.getAllUriStamps()) stamps.merge(s.uri, s.timestamp, ::maxOf)
+        return stamps
     }
 
     private fun resolveCollection(scope: DiscoverySpec.MediaScope): Uri = when (scope) {

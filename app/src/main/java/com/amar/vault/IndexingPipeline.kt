@@ -152,7 +152,12 @@ class IndexingPipeline private constructor(private val context: Context) {
                 totalChunks = chunks.size,
             )
         }
-        prof.timedStage(ProfilerStage.EMBED) {
+        // Sprint S2 — the updater attributes EMBED (inference) and HNSW (insert + persist)
+        // separately, finding the recorder via the coroutine context (E3 pattern). With the
+        // capture toggle off (prof == null) this is exactly the plain update call.
+        if (prof != null) {
+            withContext(prof) { vectorUpdater.update(entries) }
+        } else {
             vectorUpdater.update(entries)
         }
 

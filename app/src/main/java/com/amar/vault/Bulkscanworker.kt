@@ -16,9 +16,10 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import com.amar.vault.indexing.AdaptiveCooldownBurstPolicy
 import com.amar.vault.indexing.DiscoveryEngine
 import com.amar.vault.indexing.DiscoverySpec
-import com.amar.vault.indexing.FixedBurstBatchPolicy
+import com.amar.vault.indexing.PreDecodeDedup
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -85,35 +86,59 @@ class BulkScanWorker @dagger.assisted.AssistedInject constructor(
                 sinceEpochSeconds = null,
                 dedupAgainstIndexed = false,
             )
-            val uris = engine.discover(spec)
+            val candidates = engine.discoverDetailed(spec)
 
-            Log.d(TAG, "Starting bulk scan: ${uris.size} photos from ${folders.size} folders")
+            Log.d(TAG, "Starting bulk scan: ${candidates.size} photos from ${folders.size} folders")
 
-            if (uris.isEmpty()) {
+            if (candidates.isEmpty()) {
                 ScanPreferences.markInitialScanDone(applicationContext)
                 health.endIndexingSession()
                 return@withContext Result.success()
             }
 
+            // Sprint S2 — pre-decode dedup (Phase 7): skip the full-resolution decode for
+            // candidates whose URI is already indexed AND unmodified since (per MediaStore).
+            // Anything modified/unknown/moved still decodes and faces the pHash authority.
+            val indexedStamps = engine.indexedUriStamps()
+            val modSecByUri = HashMap<String, Long>(candidates.size)
+            for (cand in candidates) modSecByUri[cand.uri.toString()] = cand.dateModifiedSec
+            val uris = candidates.map { it.uri }
+
             var indexed = 0
             var skipped = 0
 
-            // Fixed 8-photo bursts with a 2s cool-down between them (skipped after the final burst).
+            // Fixed 8-photo bursts; the cool-down between them is now thermal-conditional
+            // (legacy fixed delay when no thermal signal exists — see AdaptiveCooldownBurstPolicy).
             val outcome = engine.process(
                 candidates = uris,
-                policy = FixedBurstBatchPolicy(VaultConfig.Indexing.BATCH_SIZE, VaultConfig.Indexing.COOL_DOWN_MS),
+                policy = AdaptiveCooldownBurstPolicy(
+                    applicationContext, VaultConfig.Indexing.BATCH_SIZE, VaultConfig.Indexing.COOL_DOWN_MS
+                ),
                 isActive = { !isStopped },
                 indexOne = { i, total, photoUri ->
                     // Update notification
                     setForeground(buildForegroundInfo(i + 1, total, indexed))
 
-                    try {
+                    val uriKey = photoUri.toString()
+                    if (PreDecodeDedup.shouldSkip(modSecByUri[uriKey] ?: 0L, indexedStamps[uriKey])) {
+                        IndexMetrics.increment(IndexMetrics.Event.INDEX_SKIPPED_PRE_DECODE)
+                        skipped++
+                    } else try {
                         val stream = applicationContext.contentResolver.openInputStream(photoUri)
                         if (stream != null) {
+                            val tDecode = System.currentTimeMillis()
                             val bitmap = BitmapFactory.decodeStream(stream)
                             stream.close()
                             if (bitmap != null) {
-                                pipeline.indexBitmap(bitmap, photoUri.toString(), "photo")
+                                // Sprint S2 — decode visibility (Claim C): wall time + geometry.
+                                IndexMetrics.recordDuration(
+                                    IndexMetrics.Timing.DECODE, System.currentTimeMillis() - tDecode
+                                )
+                                IndexMetrics.recordDuration(
+                                    IndexMetrics.Timing.DECODE_MEGAPIXELS_X100,
+                                    bitmap.width.toLong() * bitmap.height * 100 / 1_000_000
+                                )
+                                pipeline.indexBitmap(bitmap, uriKey, "photo")
                                 bitmap.recycle()
                                 indexed++
                             } else {

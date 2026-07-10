@@ -36,6 +36,65 @@ class FixedBurstBatchPolicy(
 }
 
 /**
+ * Sprint S2 — Solution-2 Phase 6 (minimal): the bulk path's pacing, replacing
+ * [FixedBurstBatchPolicy]'s UNCONDITIONAL cool-down with a thermal-conditional one.
+ *
+ * The fixed 2s sleep after every 8-item burst exists purely as thermal protection, but it
+ * was paid even on a cool device — on the measured 57-item corpus that is 7 × 2s = 14s of
+ * guaranteed sleep (~12% of the 118.4s wall). This policy keeps the burst size (so the
+ * thermal signal is re-read every 8 items — finer-grained than the 200-item adaptive
+ * policy) and makes the delay honest:
+ *
+ *   - thermal signal unavailable (API < 29 / no PowerManager) → the LEGACY fixed delay,
+ *     byte-identical pacing to pre-S2 — never less protection than before;
+ *   - device cool (status < MODERATE) → no sleep (counted: BULK_COOLDOWN_SKIPPED);
+ *   - thermal ≥ MODERATE → the SAME exponential backoff as [ThermalAdaptiveBatchPolicy]
+ *     (2000·2^min(status,4)) — strictly MORE protective than the fixed 2s when hot.
+ *
+ * Actually-slept cooldowns are recorded (BULK_COOLDOWN) so before/after is measurable.
+ * The thermal read is injected so the decision table is host-testable.
+ */
+class AdaptiveCooldownBurstPolicy(
+    private val size: Int,
+    private val legacyDelayMs: Long,
+    /** Returns the current thermal status (0=NONE … 6=SHUTDOWN), or null when unavailable. */
+    private val thermalStatus: () -> Int?,
+) : BatchPolicy {
+
+    constructor(context: Context, size: Int, legacyDelayMs: Long) : this(
+        size,
+        legacyDelayMs,
+        thermalStatus = thermalReader(context.getSystemService(PowerManager::class.java)),
+    )
+
+    override fun nextBatchSize(remaining: Int): Int = size
+
+    override fun postBatchDelayMs(isFinalBatch: Boolean): Long {
+        if (isFinalBatch) return 0L
+        val thermal = thermalStatus()
+        val delay = when {
+            thermal == null -> legacyDelayMs                     // no signal → legacy fixed pacing
+            thermal < THERMAL_STATUS_MODERATE -> 0L              // cool → no sleep
+            else -> 2000L * (1 shl thermal.coerceAtMost(4))      // hot → exponential backoff
+        }
+        if (delay == 0L) {
+            com.amar.vault.IndexMetrics.increment(com.amar.vault.IndexMetrics.Event.BULK_COOLDOWN_SKIPPED)
+        } else {
+            com.amar.vault.IndexMetrics.recordDuration(com.amar.vault.IndexMetrics.Timing.BULK_COOLDOWN, delay)
+        }
+        return delay
+    }
+
+    private companion object {
+        const val THERMAL_STATUS_MODERATE = 3
+
+        fun thermalReader(pm: PowerManager?): () -> Int? = {
+            if (Build.VERSION.SDK_INT >= 29 && pm != null) pm.currentThermalStatus else null
+        }
+    }
+}
+
+/**
  * Thermal- and memory-adaptive pacing — the foreground and nightly paths' shared strategy.
  *
  * Verbatim behaviour of `ThermalAwareBatchProcessor` / `IndexingForegroundService`: batch size

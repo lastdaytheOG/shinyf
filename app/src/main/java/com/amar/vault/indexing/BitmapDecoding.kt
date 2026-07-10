@@ -26,7 +26,10 @@ object BitmapDecoding {
      *   left at its default, exactly as the immutable callers did (they never set the flag).
      */
     fun loadSoftware(context: Context, uri: Uri, mutable: Boolean = false): Bitmap? {
-        return try {
+        // Sprint S2 — decode visibility (Solution-2 Claim C): full-resolution decode wall
+        // time + decoded geometry, observation only. Failed decodes record nothing.
+        val tDecode = System.currentTimeMillis()
+        val bitmap = try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val source = ImageDecoder.createSource(context.contentResolver, uri)
                 ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
@@ -40,5 +43,15 @@ object BitmapDecoding {
         } catch (e: Exception) {
             null
         }
+        if (bitmap != null) {
+            com.amar.vault.IndexMetrics.recordDuration(
+                com.amar.vault.IndexMetrics.Timing.DECODE, System.currentTimeMillis() - tDecode
+            )
+            com.amar.vault.IndexMetrics.recordDuration(
+                com.amar.vault.IndexMetrics.Timing.DECODE_MEGAPIXELS_X100,
+                bitmap.width.toLong() * bitmap.height * 100 / 1_000_000
+            )
+        }
+        return bitmap
     }
 }
